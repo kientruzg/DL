@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="vi">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Deutsch Trainer A2.2 · Thử AI</title>
+<style>
+body{max-width:760px;margin:2rem auto;padding:0 1rem;background:#f4f6fa;color:#182538;font:16px/1.55 system-ui}
+main{border-radius:18px;background:#fff;padding:clamp(1rem,4vw,2rem)} h1{font-size:1.65rem;margin:0}
+button{font:inherit;padding:.65rem 1rem;border:0;border-radius:8px;background:#165cbd;color:white;font-weight:650;cursor:pointer}
+button:disabled{opacity:.55;cursor:wait} progress{width:100%} pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;color:#29354b}
+li{border-top:1px solid #dfe6ef;padding:.55rem 0} .ok{color:#096242}.warn{color:#a32923} [hidden]{display:none!important}
+</style>
+<main>
+<h1>Thử AI chữa tiếng Đức A2.2</h1>
+<p>Bản thử riêng, không sửa Deutsch Trainer. Chỉ dùng 10 câu mẫu, không lấy bài viết hay tiến độ của bạn. Sau khi bấm nút, trình duyệt tải mô hình Qwen2.5 1.5B lần đầu và xử lý các câu ngay trên máy. Không cần khóa API.</p>
+<button id="run">Tải mô hình và thử 10 câu</button>
+<progress id="progress" max="1" hidden></progress>
+<p id="status" role="status" aria-live="polite"></p>
+<p id="score"></p>
+<ol id="results"></ol>
+</main>
+<script type="module">
+const cases=[
+ ['Früher hatte ich ein kleines Zimmer.',null],
+ ['Gestern hat mein Vater unsere Großeltern am Flughafen abholen wollen.',null],
+ ['Weil ich arbeiten muss, kann ich heute nicht kommen.',null],
+ ['Könnten Sie mir bitte einen anderen Termin geben?',null],
+ ['Mein Bruder ist älter als ich.',null],
+ ['Mein Bruder ist alter als ich.','Mein Bruder ist älter als ich.'],
+ ['Wir hat morgen keine Zeit.','Wir haben morgen keine Zeit.'],
+ ['Weil ich muss arbeiten, kann ich heute nicht kommen.','Weil ich arbeiten muss, kann ich heute nicht kommen.'],
+ ['Gestern hat mein Vater unsere Großeltern am Flughafen abholen wollten.','Gestern hat mein Vater unsere Großeltern am Flughafen abholen wollen.'],
+ ['Ich interessiere mich für der Kurs.','Ich interessiere mich für den Kurs.']
+];
+const model='Qwen2.5-1.5B-Instruct-q4f16_1-MLC';
+const prompt='Bạn chữa câu tiếng Đức trình độ A2.2. Chỉ đánh dấu SAI khi có lỗi ngữ pháp hoặc chính tả thực sự. Không đổi từ, thì hay trật tự nếu câu đã đúng. Nếu sai, hãy sửa ít nhất có thể và nêu cụ thể chỗ sai, lý do bằng tiếng Việt. Trả đúng ba dòng:\nKết quả: ĐÚNG hoặc SAI hoặc CHƯA CHẮC\nCâu sửa: câu hoàn chỉnh bằng tiếng Đức (giữ nguyên nếu đúng)\nGiải thích: một câu tiếng Việt ngắn.';
+const norm=s=>s.normalize('NFC').trim().replace(/\s+/g,' ').replace(/[.!?]+$/,'');
+function classify(raw,original,expected){
+ const state=raw.match(/^\s*(?:\*\*)?Kết quả(?:\*\*)?\s*:\s*(?:\*\*)?(ĐÚNG|SAI|CHƯA CHẮC)/im)?.[1].toLocaleUpperCase('vi');
+ const fixed=raw.match(/^\s*(?:\*\*)?Câu sửa(?:\*\*)?\s*:\s*(.+)$/im)?.[1].trim().replace(/^[*"`]+|[*"`]+$/g,'');
+ if(!expected && state==='SAI') return 'falseFlag';
+ if(!state || state==='CHƯA CHẮC' || !fixed) return 'unknown';
+ if(!expected) return state==='ĐÚNG' && norm(fixed)===norm(original)?'clean':'unknown';
+ return state==='SAI' && norm(fixed)===norm(expected)?'fixed':'miss';
+}
+const status=document.querySelector('#status'), bar=document.querySelector('#progress'), score=document.querySelector('#score'), list=document.querySelector('#results'), button=document.querySelector('#run');
+const labels={falseFlag:'Đánh dấu sai oan',unknown:'Cần xem lại',clean:'Giữ đúng câu gốc',fixed:'Sửa khớp đáp án',miss:'Không khớp bản sửa tối thiểu'};
+const seconds=ms=>(ms/1000).toFixed(1)+' giây';
+let engine;
+button.addEventListener('click',async()=>{
+ button.disabled=true; list.replaceChildren(); score.textContent=''; bar.hidden=false;
+ let phase='khởi tạo mô hình';
+ try {
+  if(!window.isSecureContext || !navigator.gpu) throw Error('Trình duyệt này không có WebGPU trong ngữ cảnh hiện tại. Hãy thử Chrome trên Mac hoặc mở file qua localhost.');
+  const adapter=await navigator.gpu.requestAdapter();
+  if(!adapter) throw Error('Không truy cập được GPU từ trình duyệt.');
+  const started=performance.now(), reused=Boolean(engine);
+  if(!engine){
+   status.textContent='Đang mở thư viện WebLLM…';
+   const {CreateMLCEngine}=await import('https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.89/+esm');
+   engine=await CreateMLCEngine(model,{initProgressCallback:(event)=>{
+    bar.value=event.progress; status.textContent='Đang chuẩn bị mô hình · '+Math.round(event.progress*100)+'%';
+   }});
+  }
+  const loadMs=performance.now()-started, times=[];
+  const n={clean:0,falseFlag:0,fixed:0,miss:0,unknown:0};
+  phase='chữa câu mẫu';
+  for(const [i,[original,expected]] of cases.entries()){
+   status.textContent='Đang chữa câu '+(i+1)+'/10'; bar.value=i/cases.length;
+   const t=performance.now();
+   const out=await engine.chat.completions.create({messages:[{role:'system',content:prompt},{role:'user',content:original}],temperature:0,max_tokens:200});
+   const ms=performance.now()-t; times.push(ms);
+   const raw=out.choices[0]?.message?.content || '(Không có phản hồi)';
+   const verdict=classify(raw,original,expected); n[verdict]++;
+   const li=document.createElement('li'), title=document.createElement('strong'), result=document.createElement('p'), details=document.createElement('details'), summary=document.createElement('summary'), pre=document.createElement('pre');
+   title.textContent=original; result.textContent=labels[verdict]+' · '+seconds(ms);
+   result.className=['clean','fixed'].includes(verdict)?'ok':'warn';
+   summary.textContent='Xem câu trả lời và đáp án đối chiếu';
+   pre.textContent=raw+'\n\nMốc đối chiếu: '+(expected||'Giữ nguyên câu gốc.');
+   details.append(summary,pre); li.append(title,result,details); list.append(li);
+  }
+  const warm=times.slice(1).sort((a,b)=>a-b);
+  status.textContent='Đã thử đủ 10 câu. '+(reused?'Dùng mô hình đã mở.':'Chuẩn bị mô hình: '+seconds(loadMs)+' (có thể đã có trong bộ nhớ trình duyệt).');
+  score.textContent='Giữ đúng '+n.clean+'/5 câu chuẩn. Chấm oan '+n.falseFlag+'/5. Sửa khớp '+n.fixed+'/5 câu sai. '+n.unknown+' câu cần xem lại. Thời gian trung vị từ câu 2 đến 10: '+seconds(warm[4])+'.';
+ }catch(e){
+  status.textContent='Không hoàn tất bước '+phase+': '+(e?.message||String(e))+' Kết quả chưa đủ để đánh giá.';
+ }finally{
+  button.disabled=false;button.textContent=engine?'Thử lại 10 câu':'Tải mô hình và thử 10 câu';bar.hidden=true;
+ }
+});
+</script>
+</html>
